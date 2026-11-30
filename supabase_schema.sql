@@ -1107,3 +1107,158 @@ drop function if exists public.jalsa_lookup_login(text, text, text);
 -- 5) on that customer's own device, clear app data (localStorage jalsa.*, sb-*-auth-token,
 --    sessionStorage jalsa.pending.signup); a stale anonymous token then fails -> guest mode.
 --    Server-side removal alone does not clear their browser.
+
+-- ============================================================
+-- CROSS-DEVICE LOGIN (phone + password credentials)
+-- ------------------------------------------------------------
+-- The app no longer uses anonymous sessions. Accounts are created with
+-- supabase.auth.signUp() using a synthetic email derived from the user's
+-- phone (p<last10digits>@jalsa.app) plus a password. Login therefore works on
+-- ANY device, not just the browser that signed up.
+--
+-- Required dashboard setting (cannot be done from SQL):
+--   Authentication > Providers > Email  ->  ENABLE the Email provider
+--   Authentication > Providers > Email  ->  turn OFF "Confirm email" / "Auto Confirm" ON
+--   (Disable "Confirm email" so signUp returns a session immediately.)
+--
+-- To let EXISTING anonymous users convert in place ("Set a password"), also:
+--   Authentication > Providers/Configuration -> enable "Allow manual linking"
+-- Conversion links the email identity first, then sets the password, and only
+-- applies immediately while "Confirm email" is OFF.
+--
+-- Nothing below changes data: it only relaxes checks that assumed every
+-- account was the admin's phoneless identity or a name+phone record.
+-- ============================================================
+
+-- The password/email columns live on auth.users (managed by Supabase Auth);
+-- profiles is untouched by credential changes, so name+phone stay as-is. The
+-- admin profile ('Administrator', phoneless) is created by the security-definer
+-- `jalsa_claim_admin`, which bypasses the profiles INSERT junk policy, so no
+-- change is needed there.
+
+-- Index for phone-based dedupe / lookup. The synthetic email is the real login
+-- key; this is a plain (non-unique) index so existing data never breaks.
+-- Uncomment the UNIQUE variant only after de-duplicating existing rows.
+create index if not exists profiles_phone_key_idx
+  on public.profiles ( (right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10)) );
+
+-- ============================================================
+-- DUPLICATE-PHONE RUNBOOK (WHY IT MATTERS)
+-- ------------------------------------------------------------
+-- Login uses p<last10digits>@jalsa.app, so two profiles sharing a phone map to
+-- ONE email, and Supabase allows only one account per email. Only one of them
+-- can get cross-device login; the other cannot be converted. Customers who
+-- never set a password are NOT affected (they keep using their own device).
+--
+-- ⚠ A "set a password" on a duplicate may auto-link via Supabase's automatic
+--   email linking and CAN'T be undone from the app. Review duplicates first.
+--
+-- 1) SEE every collision + which profile each side is (read-only):
+--   select
+--     right(regexp_replace(coalesce(phone,''),'\D','','g'),10) as phone_key,
+--     p.id, p.full_name, p.is_vendor, p.account_status, p.created_at,
+--     (select count(*) from public.vendors v where v.owner_id = p.id)              as vendor_rows,
+--     (select count(*) from public.saved_products s where s.customer_id = p.id)    as saved,
+--     (select count(*) from public.carts c where c.customer_id = p.id)             as carts,
+--     (select count(*) from public.order_intents o where o.customer_id = p.id
+--        or o.customer_key = p.id::text)                                           as orders
+--   from public.profiles p
+--   where right(regexp_replace(coalesce(p.phone,''),'\D','','g'),10) in (
+--     select right(regexp_replace(coalesce(phone,''),'\D','','g'),10)
+--     from public.profiles where phone is not null
+--     group by 1 having count(*) > 1
+--   )
+--   order by phone_key, p.created_at;
+--
+-- 2) PICK ONE profile per phone to be the "keeper" (usually the vendor, or the
+--    one with the most orders / oldest). The others are "dupes".
+--
+-- 3) MERGE dupes into the keeper using the helper below (service-role SQL
+--    Editor, back up first). It moves saved products, cart items, order history,
+--    consents and whatsapp-click keys, then deletes the dupe PROFILE.
+--    It REFUSES if the dupe owns a vendor storefront (you must decide that).
+--      select public.jalsa_merge_profiles(
+--        'KEEPER-UUID'::uuid, 'DUPE-UUID'::uuid);
+--    Then (service role) drop the dupe's auth identity + sessions:
+--      delete from auth.users where id = 'DUPE-UUID'::uuid;
+--
+-- 3b) If the DUPE owns a vendor row (two storefronts on one phone), decide first:
+--    -- same shop signed up twice -> keep one, delete the other storefront:
+--    delete from public.vendors where owner_id = 'DUPE-UUID'::uuid;   -- cascades products
+--    -- two DIFFERENT real businesses sharing a phone -> can't share one login;
+--    --   change one account's phone to a different number, then merge/log in.
+--    -- or move the surviving storefront to the keeper:
+--    update public.vendors set owner_id = 'KEEPER-UUID'::uuid where owner_id = 'DUPE-UUID'::uuid;
+--
+-- 4) After cleanup the remaining profile can "Set a password" cleanly and log in
+--    from any device. The owner of a deleted/merged dupe keeps their data but
+--    must sign in on the SAME device as before (or be told to re-signup).
+-- ============================================================
+
+-- Helper: merge one profile into another (dupe -> keeper). SECURITY DEFINER so
+-- it can cross RLS; NOT granted to app roles, run it only from the SQL Editor.
+create or replace function public.jalsa_merge_profiles(p_keeper uuid, p_dupe uuid)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_keeper_cart uuid;
+begin
+  if p_keeper is null or p_dupe is null then
+    return 'keeper and dupe ids are required';
+  end if;
+  if p_keeper = p_dupe then
+    return 'keeper and dupe are the same id';
+  end if;
+  if not exists (select 1 from public.profiles where id = p_keeper) then
+    return 'keeper profile not found';
+  end if;
+  if not exists (select 1 from public.profiles where id = p_dupe) then
+    return 'dupe profile not found (already merged?)';
+  end if;
+  if exists (select 1 from public.vendors where owner_id = p_dupe) then
+    return 'dupe owns a vendor storefront; handle it explicitly first (step 3b)';
+  end if;
+
+  -- saved products (PK is customer_id+product_id -> ignore overlaps)
+  insert into public.saved_products (customer_id, product_id, created_at)
+    select p_keeper, product_id, created_at
+    from public.saved_products where customer_id = p_dupe
+  on conflict (customer_id, product_id) do nothing;
+  delete from public.saved_products where customer_id = p_dupe;
+
+  -- cart items -> keeper cart (create it if needed)
+  v_keeper_cart := (select id from public.carts where customer_id = p_keeper);
+  if v_keeper_cart is null then
+    insert into public.carts (customer_id) values (p_keeper) returning id into v_keeper_cart;
+  end if;
+  insert into public.cart_items (cart_id, product_id, quantity, price_snapshot)
+    select v_keeper_cart, ci.product_id, ci.quantity, ci.price_snapshot
+    from public.cart_items ci
+    join public.carts c on c.id = ci.cart_id
+    where c.customer_id = p_dupe;
+  delete from public.carts where customer_id = p_dupe;   -- cascades cart_items
+
+  -- order history, consents, analytics keys
+  update public.order_intents set customer_id = p_keeper where customer_id = p_dupe;
+  update public.user_consents set user_id = p_keeper where user_id = p_dupe;
+  update public.whatsapp_clicks
+     set payload = jsonb_set(payload, '{customer_key}', to_jsonb(p_keeper::text))
+   where payload->>'customer_key' = p_dupe::text;
+
+  -- keep the vendor flag if the dupe had it but owned no storefront row
+  if exists (select 1 from public.profiles where id = p_dupe and is_vendor)
+     and not exists (select 1 from public.profiles where id = p_keeper and is_vendor) then
+    update public.profiles set is_vendor = true where id = p_keeper;
+  end if;
+
+  delete from public.profiles where id = p_dupe;
+
+  return 'merged dupe ' || p_dupe || ' into keeper ' || p_keeper;
+end;
+$$;
+
+revoke all on function public.jalsa_merge_profiles(uuid, uuid) from public;
+revoke all on function public.jalsa_merge_profiles(uuid, uuid) from anon, authenticated;

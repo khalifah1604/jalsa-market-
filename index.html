@@ -754,7 +754,7 @@ const CONFIG = {
   ADMIN_PATH: 'Adminfash'
 };
 const IS_CONFIGURED = Boolean(CONFIG.SUPABASE_URL && CONFIG.SUPABASE_ANON_KEY);
-const BUILD = '2026-11-25-order-tracking';
+const BUILD = '2026-11-30-credential-auth';
 window.JALSA_BUILD = BUILD;
 const WA_SUPPORT_DISPLAY = '09037343145';
 
@@ -811,6 +811,29 @@ function normalizePhone(s) {
 /* match key for login: digits, last-10 tolerant (matches existing last-10 matching) */
 function phoneMatchKey(s) { const d = phoneDigits(s); return d.length > 10 ? d.slice(-10) : d; }
 
+/* ---- login credentials: phone + password, no email address required ----
+   Supabase Auth needs an email-shaped identifier, so we derive a synthetic,
+   stable one from the phone's match key. The user never sees or types it.
+   Cross-device login works because the password is the real credential. */
+const PASSWORD_MIN = 6;
+function phoneToEmail(phone) { return 'p' + phoneMatchKey(phone) + '@jalsa.app'; }
+function passwordIsValid(pw) { return String(pw ?? '').length >= PASSWORD_MIN; }
+function friendlyAuthError(error) {
+  const msg = String(error?.message || error || '').toLowerCase();
+  if (msg.includes('invalid login credentials')) return 'Wrong phone number or password.';
+  if (msg.includes('already registered') || msg.includes('user already exists')) return 'An account with this phone number already exists. Please log in instead.';
+  if (msg.includes('password should be at least')) return `Password must be at least ${PASSWORD_MIN} characters.`;
+  if (msg.includes('email provider') || msg.includes('email_provider_disabled')) return 'Sign-in is temporarily unavailable. Please contact support.';
+  if (msg.includes('rate limit') || msg.includes('too many')) return 'Too many attempts. Please wait a moment and try again.';
+  if (msg.includes('failed to fetch') || msg.includes('network')) return 'Network problem. Check your connection and try again.';
+  // A duplicate phone maps to an email another account already owns.
+  if (msg.includes('email address') && (msg.includes('already') || msg.includes('in use')) ||
+      msg.includes('already been registered') || msg.includes('already registered')) {
+    return 'This phone number is already linked to another account. Please contact support so we can merge them.';
+  }
+  return error?.message || 'Something went wrong. Please try again.';
+}
+
 const timeAgo = (iso) => {
   if (!iso) return '';
   const d = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -824,33 +847,6 @@ const timeAgo = (iso) => {
 const debounce = (fn, ms = 320) => {
   let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 };
-
-function authEmailError(error) {
-  const message = String(error?.message || error || '').toLowerCase();
-  if (message.includes('rate limit') || message.includes('too many') || message.includes('email_rate_limit') || message.includes('over_email_send_rate_limit')) {
-    return 'Too many email requests. Please wait a few minutes, check your inbox or spam folder, and try again.';
-  }
-  if (message.includes('invalid') && message.includes('email')) {
-    return 'The email address is invalid or not accepted. Please use a valid email (e.g. yourname@gmail.com).';
-  }
-  if (message.includes('invalid login credentials')) {
-    return 'The email could not be verified. Request a new sign-in email.';
-  }
-  if (message.includes('email not confirmed')) {
-    return 'Open the confirmation email link before signing in again.';
-  }
-  return error?.message || 'Unable to send the email. Please try again.';
-}
-
-function canSendAuthEmail(email) {
-  const key = `jalsa.email.sent.${String(email).trim().toLowerCase()}`;
-  const previous = Number(sessionStorage.getItem(key) || '0');
-  const waitSeconds = 60 - Math.floor((Date.now() - previous) / 1000);
-  if (previous && waitSeconds > 0) {
-    throw new Error(`A sign-in email was just sent. Check your inbox or spam folder and wait ${waitSeconds} seconds before requesting another.`);
-  }
-  sessionStorage.setItem(key, String(Date.now()));
-}
 
 function toast(msg, type = '') {
   const wrap = $('#toast-wrap');
@@ -960,7 +956,8 @@ const state = {
   session: null,
   profile: null,
   vendor: null,            // vendor row owned by current user
-  loginRole: 'user',            // vendor row owned by current user
+  loginRole: 'user',
+  needsCredential: false,   // true when the signed-in session is a legacy anonymous account (no password yet)
   isAdmin: false,
   mode: 'customer',        // 'customer' | 'vendor'
   cart: [],                // [{ id, product_id, quantity, price_snapshot, product, vendor }]
@@ -1487,13 +1484,10 @@ function storageUrl(path) {
 /* ------------------------------------------------------------
    5. AUTH
    ------------------------------------------------------------ */
-/* Soft logout: anonymous accounts have no credentials, so a real signOut()
-   would make the account impossible to sign back into. Instead we keep the
-   Supabase session on this device and only gate it behind this flag. Login
-   re-attaches the session after matching the saved name + phone. */
-const SIGNED_OUT_KEY = 'jalsa.signed_out';
-function isSignedOut() { try { return localStorage.getItem(SIGNED_OUT_KEY) === '1'; } catch { return false; } }
-function setSignedOut(v) { try { v ? localStorage.setItem(SIGNED_OUT_KEY, '1') : localStorage.removeItem(SIGNED_OUT_KEY); } catch (_) {} }
+/* Accounts now carry a real credential (phone-derived email + password), so
+   login works on any device and logout can safely call signOut().
+   Legacy anonymous accounts (no email) are flagged so the UI can ask the user
+   to "secure" the account once by setting a password. */
 
 /* Cart is only for signed-in customers. A visitor (no profile) must sign up or
    log in first so orders always carry a real name and phone number. */
@@ -1510,10 +1504,12 @@ async function restoreSession() {
     if (state.profile) await afterAuth();
     return Boolean(state.profile);
   }
-  if (isSignedOut()) { state.session = null; return false; }
   const { data } = await supabase.auth.getSession();
   state.session = data?.session || null;
   if (!state.session) return false;
+
+  // A legacy anonymous account has no email credential -> device-bound.
+  state.needsCredential = !state.session.user?.email;
 
   const { data: prof } = await supabase.from('profiles').select('*').eq('id', state.session.user.id).maybeSingle();
   if (!prof) return false;
@@ -1572,13 +1568,13 @@ async function refreshSaved() {
   updateSavedBadge();
 }
 
-async function customerSignup({ fullName, phone, consent }) {
-  setSignedOut(false);
+async function customerSignup({ fullName, phone, password, consent }) {
   // anti-junk: real name (not punctuation-only like ".....") + a real phone number
   const cleanName = normalizeName(fullName);
   if (!nameIsValid(cleanName)) throw new Error('Please enter your real full name (not just symbols).');
   const cleanPhone = normalizePhone(phone);
   if (!phoneIsValid(cleanPhone)) throw new Error('Please enter a valid phone number.');
+  if (!passwordIsValid(password)) throw new Error(`Please choose a password of at least ${PASSWORD_MIN} characters.`);
   if (!supabase) {
     state.profile = {
       id: 'demo-user', full_name: cleanName, phone: cleanPhone,
@@ -1588,12 +1584,27 @@ async function customerSignup({ fullName, phone, consent }) {
     await afterAuth();
     return;
   }
-  // Sign in anonymously — no email or verification needed at all.
-  const { data: anonData, error: anonError } = await supabase.auth.signInAnonymously();
-  if (anonError) throw new Error('Could not create account: ' + anonError.message);
-  const uid = anonData?.user?.id;
+  // Create a real account the user can log into on ANY device: a synthetic
+  // email derived from the phone plus a password they choose.
+  const { data: signData, error: signError } = await supabase.auth.signUp({
+    email: phoneToEmail(cleanPhone),
+    password,
+    options: { data: { full_name: cleanName, phone: cleanPhone } }
+  });
+  if (signError) throw new Error(friendlyAuthError(signError));
+  const uid = signData?.user?.id;
   if (!uid) throw new Error('Could not create account. Please try again.');
-  // Save profile to DB (name + phone are the login credentials, so fail loudly).
+  // With confirmation OFF, an already-registered email returns a user with an
+  // empty identities array instead of an error — catch it so we don't hijack
+  // someone else's account by overwriting their profile.
+  if (Array.isArray(signData.user.identities) && signData.user.identities.length === 0) {
+    throw new Error('An account with this phone number already exists. Please log in instead.');
+  }
+  // When email confirmation is ON, Supabase returns no session and does not
+  // let us write the profile yet. We rely on the dashboard setting being OFF.
+  if (!signData.session) {
+    throw new Error('Account created but not signed in. Enable "Auto Confirm" (disable email confirmation) in Supabase Auth settings, then try again.');
+  }
   const { error: profError } = await supabase.from('profiles').upsert({
     id: uid, full_name: cleanName, phone: cleanPhone,
     marketing_consent: consent, is_vendor: false
@@ -1607,7 +1618,6 @@ async function customerSignup({ fullName, phone, consent }) {
 }
 
 async function vendorSignup(form) {
-  setSignedOut(false);
   // anti-junk: real owner name + business name + a real phone number
   const ownerName = normalizeName(form.owner_name);
   if (!nameIsValid(ownerName)) throw new Error("Please enter the owner's real full name (not just symbols).");
@@ -1615,6 +1625,7 @@ async function vendorSignup(form) {
   if (!nameIsValid(businessName)) throw new Error('Please enter a real business name (not just symbols).');
   const cleanPhone = normalizePhone(form.phone);
   if (!phoneIsValid(cleanPhone)) throw new Error('Please enter a valid WhatsApp number.');
+  if (!passwordIsValid(form.password)) throw new Error(`Please choose a password of at least ${PASSWORD_MIN} characters.`);
   if (!supabase) {
     const slug = `${slugify(businessName) || 'store'}-${Math.random().toString(36).slice(2, 6)}`;
     state.profile = {
@@ -1637,12 +1648,21 @@ async function vendorSignup(form) {
     await afterAuth();
     return state.vendor;
   }
-  // Sign in anonymously — no email or verification needed at all.
-  const { data: anonData, error: anonError } = await supabase.auth.signInAnonymously();
-  if (anonError) throw new Error('Could not create vendor account: ' + anonError.message);
-  const uid = anonData?.user?.id;
+  // Create a real account the owner can log into on ANY device.
+  const { data: signData, error: signError } = await supabase.auth.signUp({
+    email: phoneToEmail(cleanPhone),
+    password: form.password,
+    options: { data: { full_name: ownerName, phone: cleanPhone } }
+  });
+  if (signError) throw new Error(friendlyAuthError(signError));
+  const uid = signData?.user?.id;
   if (!uid) throw new Error('Could not create account. Please try again.');
-  // Save profile to DB (name + phone are the login credentials, so fail loudly).
+  if (Array.isArray(signData.user.identities) && signData.user.identities.length === 0) {
+    throw new Error('An account with this phone number already exists. Please log in instead.');
+  }
+  if (!signData.session) {
+    throw new Error('Account created but not signed in. Enable "Auto Confirm" (disable email confirmation) in Supabase Auth settings, then try again.');
+  }
   const { error: profError } = await supabase.from('profiles').upsert({
     id: uid, full_name: ownerName, phone: cleanPhone, is_vendor: true
   });
@@ -1673,100 +1693,107 @@ async function vendorSignup(form) {
   return { checkEmail: false, role: 'vendor' };
 }
 
-async function loginByNameAndPhone(role, name, phone) {
-  const cleanName  = normalizeName(name);
-  const cleanPhone = phoneDigits(phone);
-  if (!cleanName || !cleanPhone) throw new Error('Enter both your name and phone number.');
+async function loginByPhone(role, phone, password) {
+  const cleanPhone = normalizePhone(phone);
+  if (!phoneIsValid(cleanPhone)) throw new Error('Please enter a valid phone number.');
+  if (!password) throw new Error('Please enter your password.');
 
   if (!supabase) {
-    if (role === 'vendor') {
-      state.profile = { id: 'demo-vendor', full_name: cleanName, phone, is_vendor: true };
-      state.vendor  = { id: 'demo-vendor-store', owner_id: 'demo-vendor', business_name: cleanName,
-                        slug: 'demo-store', status: 'approved', whatsapp_number: phone };
-      LOCAL.profile = state.profile;
-      state.mode = 'vendor';
-    } else {
-      const existing = LOCAL.profile;
-      state.profile = existing
-        ? { ...existing, full_name: cleanName, phone }
-        : { id: 'demo-user', full_name: cleanName, phone, created_at: new Date().toISOString() };
-      LOCAL.profile = state.profile;
-      state.mode = 'customer';
-    }
+    const existing = LOCAL.profile;
+    state.profile = existing
+      ? { ...existing, phone: cleanPhone }
+      : { id: role === 'vendor' ? 'demo-vendor' : 'demo-user', full_name: 'Demo user', phone: cleanPhone, is_vendor: role === 'vendor' };
+    LOCAL.profile = state.profile;
+    state.mode = role === 'vendor' ? 'vendor' : 'customer';
     await afterAuth();
     return;
   }
 
-  // Anonymous sessions can't re-authenticate after a real signOut, so "login"
-  // re-attaches this device's existing session after matching name + phone.
-  const { data: sessData, error: sessError } = await supabase.auth.getSession();
-  if (sessError) throw new Error(sessError.message);
-  const session = sessData?.session || null;
-  if (!session?.user) {
-    throw new Error('No account found on this device. Please sign up first.');
+  // Real credential login — works on any device, not just the signup browser.
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: phoneToEmail(cleanPhone),
+    password
+  });
+  if (error) throw new Error(friendlyAuthError(error));
+  if (!data?.session) throw new Error('Could not sign in. Please try again.');
+
+  const ok = await restoreSession();
+  if (!ok || !state.profile) {
+    await supabase.auth.signOut();
+    throw new Error('Signed in, but this account has no profile. Please contact support.');
+  }
+  if (role === 'vendor' && !state.profile.is_vendor) {
+    await supabase.auth.signOut();
+    throw new Error('This account is registered as a customer, not a vendor.');
+  }
+  state.mode = role === 'vendor' ? 'vendor' : 'customer';
+  // restoreSession() already ran afterAuth() (cart + saved sync).
+}
+
+/* Legacy anonymous accounts (created before credentials existed) are bound to
+   the browser that made them. Letting the user set a password once converts the
+   account into a portable one without losing any data. */
+function openSecureAccountSheet() {
+  openSheet(`
+    <h2>Set a password</h2>
+    <div class="sheet-body">
+      <p class="sub" style="font-size:.83rem;margin-bottom:14px">Choose a password so you can log in from any phone or browser. Your orders, cart and saved items stay exactly as they are.</p>
+      <form id="form-secure" class="form-grid" novalidate>
+        <div class="field">
+          <label class="label" for="s-password">New password *</label>
+          <input class="input" id="s-password" name="password" type="password" autocomplete="new-password" required placeholder="At least ${PASSWORD_MIN} characters">
+        </div>
+        <div class="field">
+          <label class="label" for="s-confirm">Confirm password *</label>
+          <input class="input" id="s-confirm" name="confirm" type="password" autocomplete="new-password" required placeholder="Re-enter password">
+        </div>
+        <p class="field-error hide" id="s-error"></p>
+        <div class="sheet-actions">
+          <button class="btn btn-primary btn-block" type="submit">Save password</button>
+          <button class="btn btn-ghost btn-block" type="button" data-action="close-sheet">Cancel</button>
+        </div>
+      </form>
+    </div>`);
+}
+
+async function secureLegacyAccount(password) {
+  if (!passwordIsValid(password)) throw new Error(`Password must be at least ${PASSWORD_MIN} characters.`);
+  if (!supabase || !state.session?.user) throw new Error('You are not signed in.');
+
+  const phone = state.profile?.phone || state.session.user.phone || '';
+  if (!phoneDigits(phone)) {
+    throw new Error('This account has no phone number saved, so it cannot be secured automatically. Please contact support.');
+  }
+  const email = phoneToEmail(phone);
+
+  // Supabase rejects `updateUser({ email, password })` on an anonymous user
+  // ("Updating password of an anonymous user is not possible"). The documented
+  // order is: attach the email identity first, then set the password. With
+  // "Confirm email" OFF the email attaches and auto-verifies immediately.
+  const { error: emailError } = await supabase.auth.updateUser({ email });
+  if (emailError) throw new Error(friendlyAuthError(emailError));
+
+  const { error: pwError } = await supabase.auth.updateUser({ password });
+  if (pwError) throw new Error(friendlyAuthError(pwError));
+
+  // updateUser can silently succeed while the identity stays anonymous, so we
+  // verify the credential actually exists before telling the user they're safe.
+  const { data: check } = await supabase.auth.getUser();
+  const verified = Boolean(check?.user?.email) ||
+    (Array.isArray(check?.user?.identities) && check.user.identities.some(i => i.provider === 'email'));
+  if (!verified) {
+    throw new Error('Could not finish securing this account. Please ensure "Confirm email" is turned OFF in Supabase Auth settings, then try again or contact support.');
   }
 
-  const { data: prof, error: lookupError } = await supabase
-    .from('profiles')
-    .select('*')
-    .eq('id', session.user.id)
-    .maybeSingle();
-  if (lookupError) throw new Error(lookupError.message);
-  if (!prof) {
-    console.warn('[Jalsa] Login: session', session.user.id, 'has no profiles row');
-    throw new Error('Your saved session has no profile. Please sign up again.');
-  }
-
-  const storedPhone = phoneDigits(prof.phone);
-  if (!storedPhone) {
-    throw new Error('This account has no phone number saved. Please sign up again so we can store it.');
-  }
-  const phoneOk = storedPhone === cleanPhone || phoneMatchKey(storedPhone) === phoneMatchKey(cleanPhone);
-  if (!phoneOk) {
-    throw new Error('That phone number does not match the account saved on this device.');
-  }
-  // blocked accounts cannot re-attach
-  if (prof.account_status && prof.account_status !== 'active') {
-    throw new Error('This account is not active. Please contact support.');
-  }
-
-  const { data: v } = await supabase.from('vendors').select('*').eq('owner_id', prof.id).maybeSingle();
-  const vendorRow = v || null;
-
-  const sameFirstWord = (a, b) => {
-    const x = String(a || '').trim().split(/\s+/)[0].toLowerCase();
-    const y = String(b || '').trim().split(/\s+/)[0].toLowerCase();
-    return !!x && !!y && x === y;          // both must be present and match (no empty-match)
-  };
-  const nameOk = role === 'vendor'
-    ? sameFirstWord(vendorRow?.business_name, cleanName) || sameFirstWord(prof.full_name, cleanName)
-    : sameFirstWord(prof.full_name, cleanName);
-  if (!nameOk) {
-    throw new Error(role === 'vendor'
-      ? 'Business name does not match the account saved on this device.'
-      : 'Name does not match the account saved on this device.');
-  }
-  if (role === 'vendor' && !prof.is_vendor) {
-    throw new Error('This account is not registered as a vendor.');
-  }
-
-  setSignedOut(false);
-  state.session = session;
-  state.profile = prof;
-  LOCAL.profile = prof;
-  if (role === 'vendor' || prof.is_vendor) {
-    state.vendor = vendorRow;
-    state.mode = 'vendor';
-  } else {
-    state.mode = 'customer';
-  }
-  await afterAuth();
+  state.needsCredential = false;
+  toast('Account secured — you can now log in on any device.');
+  return true;
 }
 
 async function logout() {
-  if (supabase) setSignedOut(true);
+  if (supabase) { try { await supabase.auth.signOut(); } catch (_) {} }
   else { LOCAL.profile = null; }
-  state.session = null; state.profile = null; state.vendor = null;
+  state.session = null; state.profile = null; state.vendor = null; state.needsCredential = false;
   state.cart = []; state.saved = new Set(); state.isAdmin = false; state.mode = 'customer';
   updateCartBadge();
   updateSavedBadge();
@@ -1981,7 +2008,7 @@ function skeletonGrid(n = 6) {
 /* ------------------------------------------------------------
    8. RENDER — AUTH SCREEN
    ------------------------------------------------------------ */
-function renderAuth(view = 'login', data = null) {
+function renderAuth(view = 'login') {
   const el = $('#auth');
   $('#app').classList.add('hide');
   el.classList.remove('hide');
@@ -1989,41 +2016,6 @@ function renderAuth(view = 'login', data = null) {
 
   if (view === 'welcome') {
     return renderAuth('login');
-  }
-
-  if (view === 'check-email') {
-    el.classList.add('auth-card-layout');
-    const email = data?.email || 'your email address';
-    const isVendor = data?.role === 'vendor';
-    el.innerHTML = `
-      <div class="auth-header">
-        <img class="auth-brand" src="./jalsa%20logo.png" alt="Jalsa Market">
-        <h1>Check Your Email</h1>
-        <p>Verification link sent</p>
-      </div>
-      <div class="auth-body-card">
-        <div class="auth-card" style="text-align:center">
-          <div style="width:68px;height:68px;border-radius:50%;background:var(--green-soft);color:var(--green);display:grid;place-items:center;margin:0 auto 16px;">
-            <svg style="width:34px;height:34px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/>
-              <polyline points="22,6 12,13 2,6"/>
-            </svg>
-          </div>
-          <h2>Verification Sent!</h2>
-          <p style="margin-top:8px;font-size:.88rem">
-            We sent a secure sign-in link to<br>
-            <strong style="color:var(--text);font-size:.95rem;word-break:break-all">${esc(email)}</strong>
-          </p>
-          <div class="notice info" style="margin:20px 0;text-align:left">
-            <span>Click the confirmation link in the email to activate your ${isVendor ? 'vendor storefront' : 'account'} and continue.</span>
-          </div>
-          <p class="sub" style="font-size:.76rem;margin-bottom:22px">
-            Didn't receive it? Check your spam/junk folder or wait 60 seconds before requesting another email.
-          </p>
-          <button class="btn btn-primary btn-block btn-lg" data-action="auth-view" data-view="login">Back to Log In</button>
-        </div>
-      </div>`;
-    return;
   }
 
   if (view === 'customer') {
@@ -2051,6 +2043,11 @@ function renderAuth(view = 'login', data = null) {
               <label class="label" for="c-phone">Phone number *</label>
               <input class="input" id="c-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" required placeholder="0803 000 0000">
             </div>
+            <div class="field">
+              <label class="label" for="c-password">Password *</label>
+              <input class="input" id="c-password" name="password" type="password" autocomplete="new-password" required placeholder="At least 6 characters">
+            </div>
+            <p class="sub" style="font-size:.76rem;margin:-4px 0 0">Use your phone number and this password to log in on any device.</p>
             <label class="check">
               <input type="checkbox" name="consent">
               <span>I agree to receive Jalsa Market announcements and updates through WhatsApp.</span>
@@ -2099,6 +2096,11 @@ function renderAuth(view = 'login', data = null) {
               <label class="label" for="v-phone">WhatsApp phone number *</label>
               <input class="input" id="v-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" required placeholder="0803 000 0000">
             </div>
+            <div class="field">
+              <label class="label" for="v-password">Password *</label>
+              <input class="input" id="v-password" name="password" type="password" autocomplete="new-password" required placeholder="At least 6 characters">
+            </div>
+            <p class="sub" style="font-size:.76rem;margin:-4px 0 0">You'll manage this storefront by logging in with your phone number and password.</p>
             <div class="field">
               <label class="label" for="v-category">Business category *</label>
               <select class="select" id="v-category" name="business_category" required>
@@ -2168,12 +2170,12 @@ function renderAuth(view = 'login', data = null) {
           </div>
           <form id="form-login" class="form-grid" novalidate>
             <div class="field">
-              <label class="label" for="l-name">${isVendor ? 'Business name *' : 'Full name *'}</label>
-              <input class="input" id="l-name" name="name" type="text" autocomplete="${isVendor ? 'organization' : 'name'}" placeholder="${isVendor ? 'Al-Barakah Snacks' : 'Khalifah Bello'}" required>
-            </div>
-            <div class="field">
               <label class="label" for="l-phone">Phone number *</label>
               <input class="input" id="l-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="0803 000 0000" required>
+            </div>
+            <div class="field">
+              <label class="label" for="l-password">Password *</label>
+              <input class="input" id="l-password" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
             </div>
             <p class="field-error hide" id="l-error"></p>
             <button class="btn btn-primary btn-lg btn-block" type="submit">Log In</button>
@@ -2857,6 +2859,13 @@ function renderMe() {
       </div>
     </div>
 
+    ${state.needsCredential ? `
+    <div class="panel" style="border-color:rgba(196,69,59,.4);background:linear-gradient(135deg,var(--danger-soft),transparent 70%),var(--surface)">
+      <h4 style="font-size:.92rem">Secure your account</h4>
+      <p class="sub" style="margin-top:5px;font-size:.79rem">Set a password so you can log in from another phone or browser. Your data stays exactly as it is.</p>
+      <button class="btn btn-primary btn-sm" style="margin-top:13px" data-action="secure-account">Set a password</button>
+    </div>` : ''}
+
     ${!state.vendor ? `
     <div class="panel" style="border-color:rgba(35,134,75,.35);background:linear-gradient(135deg,var(--green-soft),transparent 70%),var(--surface)">
       <h4 style="font-size:.92rem">Sell at Jalsa</h4>
@@ -3409,15 +3418,20 @@ async function renderAdmin(section = '') {
         if (fd.get('username') !== CONFIG.ADMIN_PATH) throw new Error('Invalid administrator credentials.');
         if (!supabase) throw new Error('Supabase is not configured.');
         const secret = String(fd.get('password') || '');
-        const { data: sessData } = await supabase.auth.getSession();
-        if (!sessData?.session) {
-          const { data: anonData, error: anonError } = await supabase.auth.signInAnonymously();
-          if (anonError) throw new Error(anonError.message);
+        // Admin identity: log in with a real admin credential derived from the
+        // username when it does not exist yet, so the session is not device-bound.
+        const adminEmail = 'admin@jalsa.app';
+        const adminPassword = 'JalsaAdmin!' + CONFIG.ADMIN_PATH;
+        const { error: signInErr } = await supabase.auth.signInWithPassword({ email: adminEmail, password: adminPassword });
+        if (signInErr) {
+          const { error: signUpErr } = await supabase.auth.signUp({ email: adminEmail, password: adminPassword });
+          if (signUpErr) throw new Error(signUpErr.message);
+          const { error: reSignErr } = await supabase.auth.signInWithPassword({ email: adminEmail, password: adminPassword });
+          if (reSignErr) throw new Error(reSignErr.message);
         }
         const { data: claimed, error: claimError } = await supabase.rpc('jalsa_claim_admin', { p_secret: secret });
         if (claimError) throw new Error(claimError.message);
         if (!claimed) throw new Error('Invalid administrator credentials.');
-        setSignedOut(false);
         const ok = await restoreSession();
         if (!ok || !state.isAdmin) throw new Error('This account does not have administrator access.');
         router();
@@ -3660,9 +3674,21 @@ document.addEventListener('click', async (e) => {
 
   if (action === 'logout') {
     e.preventDefault();
+    // Legacy anonymous accounts have no password: signing out would lock them
+    // out permanently. Force them to set a password first.
+    if (state.needsCredential) {
+      openSheet(`
+        <h2>Set a password first</h2>
+        <div class="sheet-body">This account has no password yet, so logging out would permanently lock you out. Set a password now so you can log back in anywhere.</div>
+        <div class="sheet-actions">
+          <button class="btn btn-primary btn-block" data-action="secure-account">Set a password</button>
+          <button class="btn btn-ghost btn-block" data-action="close-sheet">Cancel</button>
+        </div>`);
+      return;
+    }
     openSheet(`
       <h2>Log out?</h2>
-      <div class="sheet-body">You'll sign back in on this device with your name and phone number. This browser stays linked to this account, so use a different browser for a separate account.</div>
+      <div class="sheet-body">You can log back in with your phone number and password on any device.</div>
       <div class="sheet-actions">
         <button class="btn btn-danger btn-block" data-action="logout-confirm">Log out</button>
         <button class="btn btn-ghost btn-block" data-action="close-sheet">Cancel</button>
@@ -3670,6 +3696,12 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (action === 'logout-confirm') { closeSheet(); await logout(); return; }
+
+  if (action === 'secure-account') {
+    e.preventDefault();
+    openSecureAccountSheet();
+    return;
+  }
 
   /* ---- saved ---- */
   if (action === 'toggle-save') {
@@ -4187,6 +4219,7 @@ document.addEventListener('submit', async (e) => {
 
     const fullName = (fd.get('full_name') || '').trim();
     const phone = (fd.get('phone') || '').trim();
+    const password = (fd.get('password') || '');
 
     function showCustomerError(msg, fieldName) {
       errEl.textContent = msg;
@@ -4203,6 +4236,7 @@ document.addEventListener('submit', async (e) => {
 
     if (!nameIsValid(fullName)) return showCustomerError('Please enter your real full name (not just symbols).', 'full_name');
     if (!phoneIsValid(phone)) return showCustomerError('Please enter a valid phone number.', 'phone');
+    if (!passwordIsValid(password)) return showCustomerError(`Please choose a password of at least ${PASSWORD_MIN} characters.`, 'password');
 
     const btn = form.querySelector('button[type=submit]');
     btn.disabled = true;
@@ -4212,6 +4246,7 @@ document.addEventListener('submit', async (e) => {
       await customerSignup({
         fullName,
         phone,
+        password,
         consent: fd.get('consent') === 'on'
       });
       // afterAuth() was already called inside customerSignup; just navigate.
@@ -4256,6 +4291,7 @@ document.addEventListener('submit', async (e) => {
     if (!nameIsValid(businessName)) return showVendorError('Please enter a real business name (not just symbols).', 'business_name');
     if (!nameIsValid(ownerName)) return showVendorError("Please enter the owner's real full name (not just symbols).", 'owner_name');
     if (!phoneIsValid(phone)) return showVendorError('Please enter a valid WhatsApp number.', 'phone');
+    if (!passwordIsValid(fd.get('password') || '')) return showVendorError(`Please choose a password of at least ${PASSWORD_MIN} characters.`, 'password');
     if (!stateVal) return showVendorError('Please enter your state.', 'state');
     if (!district) return showVendorError('Please enter your district or dila.', 'district');
     if (!localJamaat) return showVendorError('Please enter your local Jamaat.', 'local_jamaat');
@@ -4285,8 +4321,8 @@ document.addEventListener('submit', async (e) => {
     errEl.classList.add('hide');
     form.querySelectorAll('.has-error').forEach(el => el.classList.remove('has-error'));
 
-    const name = (fd.get('name') || '').trim();
     const phone = (fd.get('phone') || '').trim();
+    const password = (fd.get('password') || '');
 
     function showLoginError(msg, fieldName) {
       errEl.textContent = msg;
@@ -4301,24 +4337,51 @@ document.addEventListener('submit', async (e) => {
       errEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
 
-    if (!name) return showLoginError(state.loginRole === 'vendor' ? 'Please enter your business name.' : 'Please enter your name.', 'name');
     if (!phone) return showLoginError('Please enter your phone number.', 'phone');
+    if (!password) return showLoginError('Please enter your password.', 'password');
 
     const btn = form.querySelector('button[type=submit]');
     btn.disabled = true;
     const oldText = btn.textContent;
     btn.textContent = 'Signing in...';
     try {
-      await loginByNameAndPhone(
+      await loginByPhone(
         state.loginRole,
-        name,
-        phone
+        phone,
+        password
       );
-      toast(`Welcome back, ${state.profile?.full_name || name}!`);
+      toast(`Welcome back, ${state.profile?.full_name || 'there'}!`);
       location.hash = state.loginRole === 'vendor' ? '#/vendor' : '#/home';
       await router();
     } catch (err) {
       showLoginError(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+    return;
+  }
+
+  if (form.id === 'form-secure') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const errEl = $('#s-error');
+    errEl.classList.add('hide');
+    const password = String(fd.get('password') || '');
+    const confirm = String(fd.get('confirm') || '');
+    function showSecureError(msg) { errEl.textContent = msg; errEl.classList.remove('hide'); }
+    if (!passwordIsValid(password)) return showSecureError(`Password must be at least ${PASSWORD_MIN} characters.`);
+    if (password !== confirm) return showSecureError('The two passwords do not match.');
+
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = 'Saving...';
+    try {
+      await secureLegacyAccount(password);
+      closeSheet();
+    } catch (err) {
+      showSecureError(err.message);
     } finally {
       btn.disabled = false;
       btn.textContent = oldText;
