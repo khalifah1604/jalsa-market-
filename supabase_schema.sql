@@ -1107,3 +1107,459 @@ drop function if exists public.jalsa_lookup_login(text, text, text);
 -- 5) on that customer's own device, clear app data (localStorage jalsa.*, sb-*-auth-token,
 --    sessionStorage jalsa.pending.signup); a stale anonymous token then fails -> guest mode.
 --    Server-side removal alone does not clear their browser.
+
+-- ============================================================
+-- CROSS-DEVICE LOGIN (phone + password credentials)
+-- ------------------------------------------------------------
+-- The app no longer uses anonymous sessions. Accounts are created with
+-- supabase.auth.signUp() using a synthetic email derived from the user's
+-- phone (p<last10digits>@jalsa.app) plus a password. Login therefore works on
+-- ANY device, not just the browser that signed up.
+--
+-- Required dashboard setting (cannot be done from SQL):
+--   Authentication > Providers > Email  ->  ENABLE the Email provider
+--   Authentication > Providers > Email  ->  turn OFF "Confirm email" / "Auto Confirm" ON
+--   (Disable "Confirm email" so signUp returns a session immediately.)
+--
+-- To let EXISTING anonymous users convert in place ("Set a password"), also:
+--   Authentication > Providers/Configuration -> enable "Allow manual linking"
+-- Conversion links the email identity first, then sets the password, and only
+-- applies immediately while "Confirm email" is OFF.
+--
+-- Nothing below changes data: it only relaxes checks that assumed every
+-- account was the admin's phoneless identity or a name+phone record.
+-- ============================================================
+
+-- The password/email columns live on auth.users (managed by Supabase Auth);
+-- profiles is untouched by credential changes, so name+phone stay as-is. The
+-- admin profile ('Administrator', phoneless) is created by the security-definer
+-- `jalsa_claim_admin`, which bypasses the profiles INSERT junk policy, so no
+-- change is needed there.
+
+-- Index for phone-based dedupe / lookup. The synthetic email is the real login
+-- key; this is a plain (non-unique) index so existing data never breaks.
+-- Uncomment the UNIQUE variant only after de-duplicating existing rows.
+create index if not exists profiles_phone_key_idx
+  on public.profiles ( (right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10)) );
+
+-- ============================================================
+-- DUPLICATE-PHONE RUNBOOK (WHY IT MATTERS)
+-- ------------------------------------------------------------
+-- Login uses p<last10digits>@jalsa.app, so two profiles sharing a phone map to
+-- ONE email, and Supabase allows only one account per email. Only one of them
+-- can get cross-device login; the other cannot be converted. Customers who
+-- never set a password are NOT affected (they keep using their own device).
+--
+-- ⚠ A "set a password" on a duplicate may auto-link via Supabase's automatic
+--   email linking and CAN'T be undone from the app. Review duplicates first.
+--
+-- 1) SEE every collision + which profile each side is (read-only):
+--   select
+--     right(regexp_replace(coalesce(phone,''),'\D','','g'),10) as phone_key,
+--     p.id, p.full_name, p.is_vendor, p.account_status, p.created_at,
+--     (select count(*) from public.vendors v where v.owner_id = p.id)              as vendor_rows,
+--     (select count(*) from public.saved_products s where s.customer_id = p.id)    as saved,
+--     (select count(*) from public.carts c where c.customer_id = p.id)             as carts,
+--     (select count(*) from public.order_intents o where o.customer_id = p.id
+--        or o.customer_key = p.id::text)                                           as orders
+--   from public.profiles p
+--   where right(regexp_replace(coalesce(p.phone,''),'\D','','g'),10) in (
+--     select right(regexp_replace(coalesce(phone,''),'\D','','g'),10)
+--     from public.profiles where phone is not null
+--     group by 1 having count(*) > 1
+--   )
+--   order by phone_key, p.created_at;
+--
+-- 2) PICK ONE profile per phone to be the "keeper" (usually the vendor, or the
+--    one with the most orders / oldest). The others are "dupes".
+--
+-- 3) MERGE dupes into the keeper using the helper below (service-role SQL
+--    Editor, back up first). It moves saved products, cart items, order history,
+--    consents and whatsapp-click keys, then deletes the dupe PROFILE.
+--    It REFUSES if the dupe owns a vendor storefront (you must decide that).
+--      select public.jalsa_merge_profiles(
+--        'KEEPER-UUID'::uuid, 'DUPE-UUID'::uuid);
+--    Then (service role) drop the dupe's auth identity + sessions:
+--      delete from auth.users where id = 'DUPE-UUID'::uuid;
+--
+-- 3b) If the DUPE owns a vendor row (two storefronts on one phone), decide first:
+--    -- same shop signed up twice -> keep one, delete the other storefront:
+--    delete from public.vendors where owner_id = 'DUPE-UUID'::uuid;   -- cascades products
+--    -- two DIFFERENT real businesses sharing a phone -> can't share one login;
+--    --   change one account's phone to a different number, then merge/log in.
+--    -- or move the surviving storefront to the keeper:
+--    update public.vendors set owner_id = 'KEEPER-UUID'::uuid where owner_id = 'DUPE-UUID'::uuid;
+--
+-- 4) After cleanup the remaining profile can "Set a password" cleanly and log in
+--    from any device. The owner of a deleted/merged dupe keeps their data but
+--    must sign in on the SAME device as before (or be told to re-signup).
+-- ============================================================
+
+-- Helper: merge one profile into another (dupe -> keeper). SECURITY DEFINER so
+-- it can cross RLS; NOT granted to app roles, run it only from the SQL Editor.
+create or replace function public.jalsa_merge_profiles(p_keeper uuid, p_dupe uuid)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_keeper_cart uuid;
+begin
+  if p_keeper is null or p_dupe is null then
+    return 'keeper and dupe ids are required';
+  end if;
+  if p_keeper = p_dupe then
+    return 'keeper and dupe are the same id';
+  end if;
+  if not exists (select 1 from public.profiles where id = p_keeper) then
+    return 'keeper profile not found';
+  end if;
+  if not exists (select 1 from public.profiles where id = p_dupe) then
+    return 'dupe profile not found (already merged?)';
+  end if;
+  if exists (select 1 from public.vendors where owner_id = p_dupe) then
+    return 'dupe owns a vendor storefront; handle it explicitly first (step 3b)';
+  end if;
+
+  -- saved products (PK is customer_id+product_id -> ignore overlaps)
+  insert into public.saved_products (customer_id, product_id, created_at)
+    select p_keeper, product_id, created_at
+    from public.saved_products where customer_id = p_dupe
+  on conflict (customer_id, product_id) do nothing;
+  delete from public.saved_products where customer_id = p_dupe;
+
+  -- cart items -> keeper cart (create it if needed)
+  v_keeper_cart := (select id from public.carts where customer_id = p_keeper);
+  if v_keeper_cart is null then
+    insert into public.carts (customer_id) values (p_keeper) returning id into v_keeper_cart;
+  end if;
+  insert into public.cart_items (cart_id, product_id, quantity, price_snapshot)
+    select v_keeper_cart, ci.product_id, ci.quantity, ci.price_snapshot
+    from public.cart_items ci
+    join public.carts c on c.id = ci.cart_id
+    where c.customer_id = p_dupe;
+  delete from public.carts where customer_id = p_dupe;   -- cascades cart_items
+
+  -- order history, consents, analytics keys
+  update public.order_intents set customer_id = p_keeper where customer_id = p_dupe;
+  update public.user_consents set user_id = p_keeper where user_id = p_dupe;
+  update public.whatsapp_clicks
+     set payload = jsonb_set(payload, '{customer_key}', to_jsonb(p_keeper::text))
+   where payload->>'customer_key' = p_dupe::text;
+
+  -- keep the vendor flag if the dupe had it but owned no storefront row
+  if exists (select 1 from public.profiles where id = p_dupe and is_vendor)
+     and not exists (select 1 from public.profiles where id = p_keeper and is_vendor) then
+    update public.profiles set is_vendor = true where id = p_keeper;
+  end if;
+
+  delete from public.profiles where id = p_dupe;
+
+  return 'merged dupe ' || p_dupe || ' into keeper ' || p_keeper;
+end;
+$$;
+
+revoke all on function public.jalsa_merge_profiles(uuid, uuid) from public;
+revoke all on function public.jalsa_merge_profiles(uuid, uuid) from anon, authenticated;
+
+-- ============================================================
+-- ACCOUNT RECOVERY (admin-verified)  — for legacy anonymous accounts
+-- ------------------------------------------------------------
+-- Problem: an account created under the old anonymous auth has no password.
+-- If the user cleared their browser / lost the session, they cannot prove
+-- ownership, and the account is unreachable FOREVER without admin help. The
+-- data is NOT lost (it is keyed by profiles.id); only authentication is.
+--
+-- Solution: a help-request queue. The stranded user re-signs up with a NEW
+-- account (phone + password), then asks for recovery. An admin verifies them
+-- (WhatsApp to the phone) and runs jalsa_claim_account(new_id, old_id), which
+-- moves the OLD account's data onto the NEW login. No browser needed.
+--
+-- Both functions are SECURITY DEFINER + admin-gated, and NOT granted to anon.
+-- ============================================================
+
+create table if not exists public.recovery_requests (
+  id uuid primary key default gen_random_uuid(),
+  -- The account asking. Nullable: a stranded user often cannot sign in at all,
+  -- so anyone may file a request. The admin verifies by phone before acting.
+  claimant_id uuid references auth.users(id) on delete set null,
+  claimant_phone text,
+  claimant_name text,
+  target_phone text,                     -- the OLD account's phone (what they claim)
+  note text,
+  status text not null default 'open' check (status in ('open','resolved','rejected')),
+  resolved_by uuid references auth.users(id) on delete set null,
+  resolved_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create index if not exists recovery_requests_status_idx on public.recovery_requests (status, created_at desc);
+alter table public.recovery_requests enable row level security;
+
+-- If this table predates the "anyone can file" change, relax the FK so a
+-- signed-out stranded user can file (signed out => claimant_id null).
+alter table public.recovery_requests alter column claimant_id drop not null;
+alter table public.recovery_requests drop constraint if exists recovery_requests_claimant_id_fkey;
+alter table public.recovery_requests
+  add constraint recovery_requests_claimant_id_fkey
+  foreign key (claimant_id) references auth.users(id) on delete set null;
+
+-- Anyone (signed in or not) may FILE a recovery request: a stranded legacy user
+-- usually cannot authenticate at all. Admin verifies identity by phone.
+drop policy if exists "Anyone can file recovery request" on public.recovery_requests;
+create policy "Anyone can file recovery request" on public.recovery_requests
+  for insert to anon, authenticated with check (true);
+-- Read own (if signed in) or all (admin).
+drop policy if exists "Users read own recovery request" on public.recovery_requests;
+create policy "Users read own recovery request" on public.recovery_requests
+  for select to anon, authenticated using (
+    (auth.uid() is not null and claimant_id = auth.uid()) or public.is_admin()
+  );
+drop policy if exists "Admins update recovery requests" on public.recovery_requests;
+create policy "Admins update recovery requests" on public.recovery_requests
+  for update using (public.is_admin()) with check (public.is_admin());
+
+grant select, insert on public.recovery_requests to anon, authenticated;
+grant update on public.recovery_requests to authenticated;
+
+-- Server-side filing: derive claimant_id from auth.uid() (never trust the
+-- client), and only set it when that user actually exists in auth.users —
+-- otherwise leave it null. This makes the endpoint work for signed-out users
+-- and for stale sessions, and can't trip the auth.users FK.
+create or replace function public.jalsa_request_recovery(
+  p_target_phone text,
+  p_note text default null,
+  p_name text default null
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_valid_uid uuid;
+  v_id uuid;
+begin
+  if p_target_phone is null or length(regexp_replace(p_target_phone, '\D', '', 'g')) < 7 then
+    raise exception 'invalid phone number';
+  end if;
+
+  -- only link the request to a real auth user when one exists
+  if v_uid is not null and exists (select 1 from auth.users where id = v_uid) then
+    v_valid_uid := v_uid;
+  end if;
+
+  insert into public.recovery_requests
+    (claimant_id, claimant_phone, claimant_name, target_phone, note)
+  values
+    (v_valid_uid, p_target_phone, nullif(trim(p_name), ''), p_target_phone, nullif(trim(p_note), ''))
+  returning id into v_id;
+
+  return v_id;
+end;
+$$;
+
+revoke all on function public.jalsa_request_recovery(text, text, text) from public;
+grant execute on function public.jalsa_request_recovery(text, text, text) to anon, authenticated;
+
+-- PostgREST caches the schema; without this the new RPC 404s until a restart.
+notify pgrst, 'reload schema';
+
+-- Move all of old_id's data onto new_id and remove the old profile.
+-- Refuses if the old account is another live login (has an email identity) or
+-- owns a storefront unless p_move_vendor is true (explicit admin decision).
+create or replace function public.jalsa_claim_account(
+  p_new_id uuid,
+  p_old_id uuid,
+  p_move_vendor boolean default false
+)
+returns text
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  v_old_email text;
+  v_new_cart uuid;
+begin
+  -- Called from the Supabase SQL Editor (service role) there is no end-user
+  -- JWT, so auth.uid() is null. Allow that; otherwise require an admin JWT.
+  -- (Execute is already revoked from anon/authenticated, so they can't call it.)
+  if auth.uid() is not null and not public.is_admin() then
+    return 'not authorised';
+  end if;
+  if p_new_id is null or p_old_id is null or p_new_id = p_old_id then
+    return 'invalid ids';
+  end if;
+  if not exists (select 1 from public.profiles where id = p_new_id) then
+    return 'new profile not found';
+  end if;
+  if not exists (select 1 from public.profiles where id = p_old_id) then
+    return 'old profile not found';
+  end if;
+
+  -- Old must be unusable from the app. The app ONLY logs in with
+  -- p<last10digits>@jalsa.app, so an account is reachable iff its auth email is
+  -- exactly that. Any other email (personal address, empty/anonymous) cannot be
+  -- typed into the login form => it is stranded and safe to claim.
+  select email into v_old_email from auth.users where id = p_old_id;
+  if v_old_email is not null and v_old_email = 'p' || right(regexp_replace(
+       coalesce((select phone from public.profiles where id = p_old_id), ''),
+       '\D', '', 'g'), 10) || '@jalsa.app' then
+    return 'old account already has an app login (p…@jalsa.app); it is not stranded — do not claim';
+  end if;
+
+  if exists (select 1 from public.vendors where owner_id = p_old_id) and not p_move_vendor then
+    return 'old account owns a storefront; re-run with p_move_vendor = true to move it';
+  end if;
+
+  -- saved
+  insert into public.saved_products (customer_id, product_id, created_at)
+    select p_new_id, product_id, created_at from public.saved_products where customer_id = p_old_id
+  on conflict (customer_id, product_id) do nothing;
+  delete from public.saved_products where customer_id = p_old_id;
+
+  -- cart
+  v_new_cart := (select id from public.carts where customer_id = p_new_id);
+  if v_new_cart is null then
+    insert into public.carts (customer_id) values (p_new_id) returning id into v_new_cart;
+  end if;
+  insert into public.cart_items (cart_id, product_id, quantity, price_snapshot)
+    select v_new_cart, ci.product_id, ci.quantity, ci.price_snapshot
+    from public.cart_items ci join public.carts c on c.id = ci.cart_id
+    where c.customer_id = p_old_id;
+  delete from public.carts where customer_id = p_old_id;
+
+  -- orders, consents, analytics
+  update public.order_intents set customer_id = p_new_id where customer_id = p_old_id;
+  update public.user_consents set user_id = p_new_id where user_id = p_old_id;
+  update public.whatsapp_clicks
+     set payload = jsonb_set(payload, '{customer_key}', to_jsonb(p_new_id::text))
+   where payload->>'customer_key' = p_old_id::text;
+
+  -- storefront, only when explicitly allowed
+  if p_move_vendor then
+    update public.vendors set owner_id = p_new_id where owner_id = p_old_id;
+    update public.profiles set is_vendor = true where id = p_new_id and not is_vendor;
+  end if;
+
+  -- carry the display name if the new profile is blank
+  update public.profiles n
+     set full_name = coalesce(nullif(trim(n.full_name), ''), o.full_name)
+    from public.profiles o
+   where n.id = p_new_id and o.id = p_old_id;
+
+  delete from public.profiles where id = p_old_id;   -- old profile gone; auth user can be deleted separately
+
+  return 'claimed old ' || p_old_id || ' into new ' || p_new_id ||
+         case when p_move_vendor then ' (storefront moved)' else '' end;
+end;
+$$;
+
+revoke all on function public.jalsa_claim_account(uuid, uuid, boolean) from public;
+revoke all on function public.jalsa_claim_account(uuid, uuid, boolean) from anon, authenticated;
+
+-- ONE-CLICK CLAIM BY PHONE (admin).
+-- Given a phone number, find the stranded legacy (anonymous) profile and the
+-- newest real (email/password) profile for that number, then move the legacy
+-- data onto the real one. No ids to copy. Use after verifying the person.
+create or replace function public.jalsa_claim_by_phone(p_phone text, p_move_vendor boolean default true)
+returns text
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  v_key text := right(regexp_replace(coalesce(p_phone, ''), '\D', '', 'g'), 10);
+  v_old uuid;
+  v_new uuid;
+begin
+  if auth.uid() is not null and not public.is_admin() then
+    return 'not authorised';
+  end if;
+  if length(v_key) < 7 then
+    return 'invalid phone number';
+  end if;
+
+  -- An account is REACHABLE only if its auth email is exactly the app login
+  -- p<last10digits>@jalsa.app. Anything else (personal email, empty/anonymous)
+  -- cannot be typed into the app => stranded. Prefer the OLDEST stranded one.
+  select p.id into v_old
+  from public.profiles p
+  join auth.users u on u.id = p.id
+  where right(regexp_replace(coalesce(p.phone,''),'\D','','g'),10) = v_key
+    and coalesce(u.email, '') is distinct from
+        ('p' || right(regexp_replace(coalesce(p.phone,''),'\D','','g'),10) || '@jalsa.app')
+  order by p.created_at asc
+  limit 1;
+
+  if v_old is null then
+    -- Distinguish "no account at all" from "accounts exist but all can log in".
+    if not exists (
+      select 1 from public.profiles p
+      where right(regexp_replace(coalesce(p.phone,''),'\D','','g'),10) = v_key
+    ) then
+      return 'no account at all for this phone — check the number matches what they used';
+    end if;
+    return 'every account for this phone can already log in — nothing to recover';
+  end if;
+
+  -- newest REACHABLE account for this phone = the app login to restore onto
+  select p.id into v_new
+  from public.profiles p
+  join auth.users u on u.id = p.id
+  where right(regexp_replace(coalesce(p.phone,''),'\D','','g'),10) = v_key
+    and u.email = ('p' || right(regexp_replace(coalesce(p.phone,''),'\D','','g'),10) || '@jalsa.app')
+  order by p.created_at desc
+  limit 1;
+
+  if v_new is null then
+    -- No app login for this number yet: they must sign up fresh first.
+    return 'no app login for this phone yet — sign up once in the app with this same number, then Restore again';
+  end if;
+
+  if v_new = v_old then
+    return 'nothing to do: the only account for this phone already logs in';
+  end if;
+
+  return public.jalsa_claim_account(v_new, v_old, p_move_vendor);
+end;
+$$;
+
+revoke all on function public.jalsa_claim_by_phone(text, boolean) from public;
+revoke all on function public.jalsa_claim_by_phone(text, boolean) from anon;
+-- Admin panel calls this as an authenticated user; the function itself enforces
+-- is_admin(), so granting execute to `authenticated` is required and safe.
+grant execute on function public.jalsa_claim_by_phone(text, boolean) to authenticated;
+
+notify pgrst, 'reload schema';
+
+-- Read-only helper: does a stranded account exist for this phone?
+-- Safe for anon: returns only boolean, never exposes the profile or its data.
+--
+-- Three eras of accounts exist:
+--   1) email-verification era  -> auth email is a personal address (gmail…)
+--   2) anonymous era           -> auth email is null
+--   3) phone+password era      -> auth email is exactly p<last10>@jalsa.app
+-- Only era 3 can be typed into the app's login form; 1 and 2 are stranded.
+create or replace function public.jalsa_phone_has_legacy_account(p_phone text)
+returns boolean
+language sql
+security definer
+stable
+set search_path = public, auth
+as $$
+  select exists (
+    select 1
+    from public.profiles p
+    join auth.users u on u.id = p.id
+    where right(regexp_replace(coalesce(p.phone, ''), '\D', '', 'g'), 10)
+          = right(regexp_replace(coalesce(p_phone, ''), '\D', '', 'g'), 10)
+      and length(regexp_replace(coalesce(p.phone, ''), '\D', '', 'g')) >= 7
+      and coalesce(u.email, '') is distinct from
+          ('p' || right(regexp_replace(coalesce(p.phone, ''), '\D', '', 'g'), 10) || '@jalsa.app')
+  );
+$$;
+revoke all on function public.jalsa_phone_has_legacy_account(text) from public;
+grant execute on function public.jalsa_phone_has_legacy_account(text) to anon, authenticated;
