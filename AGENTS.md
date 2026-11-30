@@ -9,6 +9,7 @@ Zero-build static PWA marketplace (Jalsa event). No package.json, no npm, no bun
 - `manifest.webmanifest`, `icons/`, `jalsa logo.png` — PWA assets
 - `supabase_schema.sql` — full schema, RLS policies, security-definer functions
 - `SUPABASE_SETUP.md`, `PROJECT_STRUCTURE.md` — docs (see "Docs lag code" below)
+- `RECOVERY_RUNBOOK.md` — how to restore a user whose legacy (anonymous) account lost its session; includes the one-time SQL to apply and the admin claim procedure
 
 ## Commands
 
