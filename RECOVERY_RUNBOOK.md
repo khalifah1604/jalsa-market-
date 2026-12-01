@@ -353,3 +353,103 @@ order by p.created_at;
 ## 5. Prevent future stranded accounts
 
 The new signup already stores a **real credential** (phone-derived email + password), so accounts created after this change are never browser-bound. No further action needed for new users.
+
+---
+
+## 6. In-place password reset for a stranded account (no new signup)
+
+Use this when the stranded person **does not want to sign up fresh** and you have
+already verified them on WhatsApp. It attaches the phone-derived email and a
+password directly to the existing `auth.users` row, so they keep the same
+account id and storefront — no `jalsa_claim_account` needed.
+
+### 6.1 Find the account
+
+```sql
+select
+  p.id as uid,
+  p.full_name,
+  p.phone,
+  p.is_vendor,
+  u.email as current_auth_email,
+  v.id as vendor_id,
+  v.business_name,
+  v.status as vendor_status
+from public.profiles p
+left join auth.users u on u.id = p.id
+left join public.vendors v on v.owner_id = p.id
+where right(regexp_replace(coalesce(p.phone,''),'\D','','g'),10) = '8028570586'
+order by p.created_at;
+```
+
+`current_auth_email = null` (or a personal email) means the account is still
+stranded and this procedure applies.
+
+### 6.2 Convert the account to phone + password (in place)
+
+Replace `NewPassword123` and the two UUIDs, then run as one transaction:
+
+```sql
+begin;
+
+update auth.users
+set email = 'p8028570586@jalsa.app',
+    email_confirmed_at = now(),
+    encrypted_password = crypt('NewPassword123', gen_salt('bf', 10)),
+    raw_app_meta_data = '{"provider":"email","providers":["email"]}'::jsonb,
+    updated_at = now()
+where id = 'b5f090cd-e7be-4f3e-a50e-7344e60a9006';
+
+insert into auth.identities (id, provider_id, user_id, identity_data, provider, last_sign_in_at, created_at, updated_at)
+select
+  gen_random_uuid()::text,
+  u.id::text,
+  u.id,
+  jsonb_build_object(
+    'sub', u.id::text,
+    'email', 'p8028570586@jalsa.app',
+    'email_verified', true,
+    'phone_verified', false
+  ),
+  'email',
+  now(), now(), now()
+from auth.users u
+where u.id = 'b5f090cd-e7be-4f3e-a50e-7344e60a9006'
+  and not exists (
+    select 1 from auth.identities i
+    where i.user_id = u.id and i.provider = 'email'
+  );
+
+update public.profiles
+set is_vendor = true
+where id = 'b5f090cd-e7be-4f3e-a50e-7344e60a9006';
+
+commit;
+```
+
+Notes:
+- The email is always `p<last-10-digits>@jalsa.app`, so for `+2348028570586` it is `p8028570586@jalsa.app`.
+- The `auth.identities` insert is required for password login in current Supabase — do not skip it.
+- Set `is_vendor = true` only if the account owns a storefront.
+
+### 6.3 Verify
+
+```sql
+select
+  u.email,
+  u.email_confirmed_at,
+  (u.encrypted_password is not null) as has_password,
+  coalesce(array_agg(i.provider) filter (where i.provider is not null), '{}') as providers,
+  p.is_vendor
+from auth.users u
+join public.profiles p on p.id = u.id
+left join auth.identities i on i.user_id = u.id
+where u.id = 'b5f090cd-e7be-4f3e-a50e-7344e60a9006'
+group by u.id, p.is_vendor;
+```
+
+Expected: `email = p8028570586@jalsa.app`, `has_password = true`, `providers = {email}`, `is_vendor = true`.
+
+The person then logs in with the phone number and the password you set above.
+To change that password later, they use **Settings → Account → Change password**
+in the app (or you re-run the `encrypted_password` update above).

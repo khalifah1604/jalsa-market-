@@ -1,4 +1,4 @@
-const CACHE_NAME = 'jalsa-market-v9';
+const CACHE_NAME = 'jalsa-market-v12';
 const APP_SHELL = [
   './',
   './index.html',
