@@ -172,6 +172,11 @@ p{ margin:0; }
   -webkit-appearance:none; -moz-appearance:none; appearance:none;
 }
 .input,.textarea{ background-color:var(--bg2); }
+.pwd-wrap{ position:relative; }
+.pwd-wrap .input{ padding-right:44px; }
+.pwd-toggle{ position:absolute; top:50%; right:6px; transform:translateY(-50%); width:36px; height:36px; display:grid; place-items:center; border:0; background:none; color:var(--muted); cursor:pointer; border-radius:9px; }
+.pwd-toggle:hover{ color:var(--text); }
+.pwd-toggle svg{ width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
 select, .select{
   background-color:var(--bg2) !important;
   background-image:none !important;
@@ -560,6 +565,10 @@ a.p-vendor:hover{ color:var(--green); text-decoration:underline; }
 .upload-box svg{ width:24px; height:24px; stroke:var(--muted); fill:none; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; margin-bottom:8px; }
 .upload-box p{ font-size:.79rem; color:var(--muted); }
 .preview-img{ width:100%; border-radius:12px; overflow:hidden; margin-top:10px; border:1px solid var(--border); }
+.img-thumb{ position:relative; width:64px; height:64px; border-radius:10px; overflow:hidden; border:1px solid var(--border); }
+.img-thumb img{ width:100%; height:100%; object-fit:cover; display:block; }
+.img-x{ position:absolute; top:3px; right:3px; width:20px; height:20px; border-radius:6px; background:rgba(0,0,0,.55); color:#fff; display:grid; place-items:center; border:0; padding:0; cursor:pointer; }
+.img-x svg{ width:12px; height:12px; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
 .progress{ height:4px; background:var(--border); border-radius:3px; overflow:hidden; margin-top:10px; }
 .progress i{ display:block; height:100%; background:var(--green); width:0; transition:width .25s var(--ease); }
 
@@ -944,7 +953,9 @@ const ICON = {
   search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',
   external:'<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5.5l3.5 2"/>',
-  pin:'<path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11Z"/><circle cx="12" cy="10" r="2.6"/>'
+  pin:'<path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11Z"/><circle cx="12" cy="10" r="2.6"/>',
+  eye:'<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>',
+  eyeOff:'<path d="M4 4l16 16"/><path d="M9.9 5.7A9.8 9.8 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17.5 17.5 0 0 1-3.3 4.1M6.5 7.2A17 17 0 0 0 2.5 12S6 18.5 12 18.5a9.6 9.6 0 0 0 3.2-.5"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>'
 };
 const icon = (name, cls = '') =>
   `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name] || ''}</svg>`;
@@ -1481,6 +1492,15 @@ function storageUrl(path) {
   return data?.publicUrl || null;
 }
 
+async function removeStorageFile(path) {
+  if (!path || /^data:|^https?:/.test(path) || !supabase) return;
+  try {
+    const bucket = path.split('/')[0];
+    const rest = path.split('/').slice(1).join('/');
+    await supabase.storage.from(bucket).remove([rest]);
+  } catch (_) {}
+}
+
 /* ------------------------------------------------------------
    5. AUTH
    ------------------------------------------------------------ */
@@ -1886,11 +1906,17 @@ function openSecureAccountSheet() {
       <form id="form-secure" class="form-grid" novalidate>
         <div class="field">
           <label class="label" for="s-password">New password *</label>
-          <input class="input" id="s-password" name="password" type="password" autocomplete="new-password" required placeholder="At least ${PASSWORD_MIN} characters">
+          <div class="pwd-wrap">
+            <input class="input" id="s-password" name="password" type="password" autocomplete="new-password" required placeholder="At least ${PASSWORD_MIN} characters">
+            <button type="button" class="pwd-toggle" data-action="toggle-password" data-target="s-password" aria-label="Show password">${icon('eye')}</button>
+          </div>
         </div>
         <div class="field">
           <label class="label" for="s-confirm">Confirm password *</label>
-          <input class="input" id="s-confirm" name="confirm" type="password" autocomplete="new-password" required placeholder="Re-enter password">
+          <div class="pwd-wrap">
+            <input class="input" id="s-confirm" name="confirm" type="password" autocomplete="new-password" required placeholder="Re-enter password">
+            <button type="button" class="pwd-toggle" data-action="toggle-password" data-target="s-confirm" aria-label="Show password">${icon('eye')}</button>
+          </div>
         </div>
         <p class="field-error hide" id="s-error"></p>
         <div class="sheet-actions">
@@ -1934,6 +1960,58 @@ async function secureLegacyAccount(password) {
   try { sessionStorage.removeItem('jalsa.secure.prompted'); } catch (_) {}
   toast('Account secured — you can now log in on any device.');
   return true;
+}
+
+function openChangePasswordSheet() {
+  openSheet(`
+    <h2>Change password</h2>
+    <form id="form-password" class="form-grid" novalidate>
+      <div class="field">
+        <label class="label" for="p-new">New password *</label>
+        <div class="pwd-wrap">
+          <input class="input" id="p-new" name="password" type="password" autocomplete="new-password" required placeholder="At least ${PASSWORD_MIN} characters">
+          <button type="button" class="pwd-toggle" data-action="toggle-password" data-target="p-new" aria-label="Show password">${icon('eye')}</button>
+        </div>
+      </div>
+      <div class="field">
+        <label class="label" for="p-confirm">Confirm password *</label>
+        <div class="pwd-wrap">
+          <input class="input" id="p-confirm" name="confirm" type="password" autocomplete="new-password" required placeholder="Re-enter password">
+          <button type="button" class="pwd-toggle" data-action="toggle-password" data-target="p-confirm" aria-label="Show password">${icon('eye')}</button>
+        </div>
+      </div>
+      <p class="field-error hide" id="p-error"></p>
+      <div class="sheet-actions">
+        <button class="btn btn-primary btn-block" type="submit">Update password</button>
+        <button class="btn btn-ghost btn-block" type="button" data-action="close-sheet">Cancel</button>
+      </div>
+    </form>`);
+}
+
+async function changePassword(password) {
+  if (!passwordIsValid(password)) throw new Error(`Password must be at least ${PASSWORD_MIN} characters.`);
+  if (!supabase || !state.session?.user) throw new Error('You are not signed in.');
+  const { error } = await supabase.auth.updateUser({ password });
+  if (error) throw new Error(friendlyAuthError(error));
+  return true;
+}
+
+function openForgotPasswordSheet() {
+  openSheet(`
+    <h2>Forgot your password?</h2>
+    <div class="sheet-body">
+      <p class="sub" style="font-size:.86rem;line-height:1.6">
+        For your security, passwords are reset only after we verify you on WhatsApp — this account has no email or SMS verification.
+      </p>
+      <p class="sub" style="font-size:.8rem;line-height:1.55;margin-top:10px">
+        Message our team below, or use account recovery if you also lost access to your original signup.
+      </p>
+    </div>
+    <div class="sheet-actions">
+      <a class="btn btn-primary btn-block" href="${supportLink('Assalamu Alaikum, I forgot my Jalsa Market password and need help resetting it.')}" target="_blank" rel="noopener">Message support on WhatsApp</a>
+      <button class="btn btn-ghost btn-block" data-action="recover-account">Recover a previous account</button>
+      <button class="btn btn-ghost btn-block" data-action="close-sheet">Cancel</button>
+    </div>`);
 }
 
 async function logout() {
@@ -2191,7 +2269,10 @@ function renderAuth(view = 'login') {
             </div>
             <div class="field">
               <label class="label" for="c-password">Password *</label>
-              <input class="input" id="c-password" name="password" type="password" autocomplete="new-password" required placeholder="At least 6 characters">
+              <div class="pwd-wrap">
+                <input class="input" id="c-password" name="password" type="password" autocomplete="new-password" required placeholder="At least 6 characters">
+                <button type="button" class="pwd-toggle" data-action="toggle-password" data-target="c-password" aria-label="Show password">${icon('eye')}</button>
+              </div>
             </div>
             <p class="sub" style="font-size:.76rem;margin:-4px 0 0">Use your phone number and this password to log in on any device.</p>
             <label class="check">
@@ -2244,7 +2325,10 @@ function renderAuth(view = 'login') {
             </div>
             <div class="field">
               <label class="label" for="v-password">Password *</label>
-              <input class="input" id="v-password" name="password" type="password" autocomplete="new-password" required placeholder="At least 6 characters">
+              <div class="pwd-wrap">
+                <input class="input" id="v-password" name="password" type="password" autocomplete="new-password" required placeholder="At least 6 characters">
+                <button type="button" class="pwd-toggle" data-action="toggle-password" data-target="v-password" aria-label="Show password">${icon('eye')}</button>
+              </div>
             </div>
             <p class="sub" style="font-size:.76rem;margin:-4px 0 0">You'll manage this storefront by logging in with your phone number and password.</p>
             <div class="field">
@@ -2321,11 +2405,17 @@ function renderAuth(view = 'login') {
             </div>
             <div class="field">
               <label class="label" for="l-password">Password *</label>
-              <input class="input" id="l-password" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
+              <div class="pwd-wrap">
+                <input class="input" id="l-password" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
+                <button type="button" class="pwd-toggle" data-action="toggle-password" data-target="l-password" aria-label="Show password">${icon('eye')}</button>
+              </div>
             </div>
             <p class="field-error hide" id="l-error"></p>
             <button class="btn btn-primary btn-lg btn-block" type="submit">Log In</button>
           </form>
+          <div style="margin-top:10px;text-align:center">
+            <button type="button" data-action="forgot-password" style="background:none;border:none;cursor:pointer;font-size:.8rem;color:var(--muted);text-decoration:underline">Forgot your password?</button>
+          </div>
           <div class="auth-toggle">
             Don't have an account?
             <a href="#" data-action="auth-view" data-view="${isVendor ? 'vendor' : 'customer'}">Sign Up</a>
@@ -2806,6 +2896,7 @@ async function renderProduct(id) {
             <button class="btn btn-ghost btn-lg" data-action="share-product" data-id="${esc(p.id)}" data-name="${esc(p.name)}" aria-label="Share">${icon('share')}</button>
           </div>
         </div>
+        <button class="btn btn-ghost btn-block" style="margin-top:10px;height:42px" data-action="report-product" data-id="${esc(p.id)}" data-name="${esc(p.name)}">${icon('flag')} Report product</button>
       </div>
     </div>
     <div style="height:36px"></div>
@@ -3112,6 +3203,11 @@ function renderSettings() {
     </div>
 
     <div class="panel">
+      <h4 style="font-size:.86rem;margin-bottom:10px">Account</h4>
+      <button class="btn btn-ghost btn-sm" data-action="change-password">Change password</button>
+    </div>
+
+    <div class="panel">
       <h4 style="font-size:.86rem;margin-bottom:8px">Privacy</h4>
       <p class="sub" style="font-size:.8rem;line-height:1.65">
         Your phone number is used only so vendors can respond to your WhatsApp enquiries.
@@ -3301,6 +3397,7 @@ async function renderVendorProducts() {
           <p>${money(p.price)} · ${p.is_available ? 'Available' : 'Unavailable'}</p>
         </div>
         <button class="icon-btn" data-action="edit-product" data-id="${esc(p.id)}" aria-label="Edit">${icon('edit')}</button>
+        <button class="icon-btn" data-action="delete-product" data-id="${esc(p.id)}" aria-label="Delete">${icon('trash')}</button>
       </div>`).join('')}</div>`
       : emptyState('box', 'No products yet', 'Add your first product so customers can discover your store.',
           '<button class="btn btn-primary" data-action="new-product">Add product</button>')}
@@ -3558,8 +3655,12 @@ async function renderAdmin(section = '') {
         <form id="form-admin" class="form-grid">
           <div class="field"><label class="label">Username</label>
             <input class="input" name="username" autocomplete="username" required></div>
-          <div class="field"><label class="label">Password</label>
-            <input class="input" name="password" type="password" autocomplete="current-password" required></div>
+          <div class="field"><label class="label" for="a-password">Password</label>
+            <div class="pwd-wrap">
+              <input class="input" id="a-password" name="password" type="password" autocomplete="current-password" required>
+              <button type="button" class="pwd-toggle" data-action="toggle-password" data-target="a-password" aria-label="Show password">${icon('eye')}</button>
+            </div>
+          </div>
           <p class="field-error hide" id="a-error"></p>
           <button class="btn btn-primary btn-block" type="submit">Sign in</button>
         </form>
@@ -3899,6 +4000,17 @@ document.addEventListener('click', async (e) => {
     openSecureAccountSheet();
     return;
   }
+  if (action === 'change-password') {
+    e.preventDefault();
+    if (!state.profile) { toast('Please sign in first.', 'err'); renderAuth('login'); return; }
+    openChangePasswordSheet();
+    return;
+  }
+  if (action === 'forgot-password') {
+    e.preventDefault();
+    openForgotPasswordSheet();
+    return;
+  }
 
   if (action === 'restore-legacy') {
     e.preventDefault();
@@ -3908,6 +4020,7 @@ document.addEventListener('click', async (e) => {
 
   if (action === 'recover-account') {
     e.preventDefault();
+    closeSheet();
     renderRecovery();
     return;
   }
@@ -4013,6 +4126,12 @@ document.addEventListener('click', async (e) => {
     const url = `${location.origin}${location.pathname}#/product/${el.dataset.id}`;
     return shareContent(url, el.dataset.name);
   }
+  if (action === 'report-product') {
+    e.preventDefault();
+    if (!requireCustomerAuth('Please sign in to report a product.')) return;
+    openReportProductSheet(el.dataset.id, el.dataset.name);
+    return;
+  }
   if (action === 'share-store') {
     const url = `${location.origin}${location.pathname}#/store/${el.dataset.slug}`;
     return shareContent(url, el.dataset.name);
@@ -4020,6 +4139,16 @@ document.addEventListener('click', async (e) => {
   if (action === 'copy') {
     try { await navigator.clipboard.writeText(el.dataset.text); toast('Copied'); }
     catch { toast('Could not copy', 'err'); }
+    return;
+  }
+  if (action === 'toggle-password') {
+    const input = document.getElementById(el.dataset.target);
+    if (input) {
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      el.innerHTML = icon(show ? 'eyeOff' : 'eye');
+      el.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    }
     return;
   }
 
@@ -4251,6 +4380,49 @@ Sent from Jalsa Market`;
   if (action === 'new-product' || action === 'edit-product') {
     return openProductEditor(el.dataset.id);
   }
+  if (action === 'delete-product') {
+    e.preventDefault();
+    openSheet(`
+      <h2>Delete product?</h2>
+      <div class="sheet-body">This permanently removes the product and its image. Customers will no longer see or order it.</div>
+      <div class="sheet-actions">
+        <button class="btn btn-danger btn-block" data-action="delete-product-confirm" data-id="${esc(el.dataset.id)}">Delete product</button>
+        <button class="btn btn-ghost btn-block" data-action="close-sheet">Cancel</button>
+      </div>`);
+    return;
+  }
+  if (action === 'delete-product-confirm') {
+    e.preventDefault();
+    const id = el.dataset.id;
+    try {
+      if (!supabase) throw new Error('Supabase is not configured.');
+      const { data: images } = await supabase.from('product_images').select('storage_path').eq('product_id', id);
+      const { error } = await supabase.from('products').delete().eq('id', id);
+      if (error) throw error;
+      await Promise.all((images || []).map(removeStorageFile));
+      state.saved.delete(id);
+      state.cart = state.cart.filter(i => i.product_id !== id);
+      updateCartBadge();
+      updateSavedBadge();
+      closeSheet();
+      toast('Product deleted');
+      await renderVendorProducts();
+    } catch (err) { toast(err.message || 'Failed to delete product', 'err'); }
+    return;
+  }
+  if (action === 'remove-product-image') {
+    e.preventDefault();
+    try {
+      if (supabase) {
+        const { error } = await supabase.from('product_images').delete().eq('id', el.dataset.imageId);
+        if (error) throw error;
+        await removeStorageFile(el.dataset.path);
+      }
+      el.closest('.img-thumb')?.remove();
+      toast('Image removed');
+    } catch (err) { toast(err.message || 'Could not remove image', 'err'); }
+    return;
+  }
 
   /* ---- admin ---- */
   if (action === 'admin-approve') {
@@ -4325,13 +4497,50 @@ function shareContent(url, title) {
   }
 }
 
+/* Report-product sheet (customer side) */
+function openReportProductSheet(id, name) {
+  openSheet(`
+    <h2>Report product</h2>
+    <form id="form-report" class="form-grid" style="margin-top:14px">
+      <div class="sheet-body" style="padding:0">${esc(name)}</div>
+      <div class="field"><label class="label">What's wrong?</label>
+        <textarea class="textarea" name="reason" required placeholder="Tell us why this product should be reviewed"></textarea>
+      </div>
+      <div class="sheet-actions">
+        <button class="btn btn-danger btn-block" type="submit">Submit report</button>
+        <button class="btn btn-ghost btn-block" type="button" data-action="close-sheet">Cancel</button>
+      </div>
+    </form>`);
+
+  $('#form-report')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const reason = String(new FormData(e.target).get('reason') || '').trim();
+    if (!reason) { toast('Please describe the problem', 'err'); return; }
+    if (!supabase) { closeSheet(); toast('Report submitted'); return; }
+    try {
+      const { error } = await supabase.from('reports').insert({
+        target_type: 'product',
+        target_id: id,
+        reason
+      });
+      if (error) throw error;
+      closeSheet();
+      toast('Report submitted. Thank you.');
+    } catch (err) { toast(err.message || 'Could not submit report', 'err'); }
+  });
+}
+
 /* Product editor sheet */
 async function openProductEditor(id) {
   const isEdit = Boolean(id);
   let product = null;
+  let existingImages = [];
   if (isEdit) {
     const { data } = await supabase.from('products').select('*').eq('id', id).maybeSingle();
     product = data;
+    const { data: imgs } = await supabase.from('product_images')
+      .select('id,storage_path,sort_order').eq('product_id', id).order('sort_order', { ascending: true });
+    existingImages = imgs || [];
   }
   openSheet(`
     <h2>${isEdit ? 'Edit product' : 'New product'}</h2>
@@ -4350,9 +4559,14 @@ async function openProductEditor(id) {
       <div class="field"><label class="label">Description</label>
         <textarea class="textarea" name="description">${esc(product?.description || '')}</textarea></div>
       <div class="field"><label class="label">Product image</label>
+        ${existingImages.length ? `<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">${existingImages.map(img => `
+          <div class="img-thumb" data-image-id="${esc(img.id)}">
+            <img src="${esc(storageUrl(img.storage_path))}" alt="">
+            <button type="button" class="img-x" data-action="remove-product-image" data-image-id="${esc(img.id)}" data-path="${esc(img.storage_path)}" aria-label="Remove image">${icon('trash')}</button>
+          </div>`).join('')}</div>` : ''}
         <label class="upload-box" style="display:block">
           <input type="file" accept="image/*" class="sr-only" id="product-image-input">
-          ${icon('camera')}<p>Tap to upload (auto-optimised)</p>
+          ${icon('camera')}<p>Tap to ${isEdit ? 'add another image' : 'upload (auto-optimised)'}</p>
         </label>
         <div class="progress hide" id="upload-progress"><i></i></div>
       </div>
@@ -4665,6 +4879,34 @@ document.addEventListener('submit', async (e) => {
       closeSheet();
     } catch (err) {
       showSecureError(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+    return;
+  }
+
+  if (form.id === 'form-password') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const errEl = $('#p-error');
+    errEl.classList.add('hide');
+    const password = String(fd.get('password') || '');
+    const confirm = String(fd.get('confirm') || '');
+    function showPasswordError(msg) { errEl.textContent = msg; errEl.classList.remove('hide'); }
+    if (!passwordIsValid(password)) return showPasswordError(`Password must be at least ${PASSWORD_MIN} characters.`);
+    if (password !== confirm) return showPasswordError('The two passwords do not match.');
+
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = 'Updating...';
+    try {
+      await changePassword(password);
+      closeSheet();
+      toast('Password updated');
+    } catch (err) {
+      showPasswordError(err.message);
     } finally {
       btn.disabled = false;
       btn.textContent = oldText;
